@@ -72,14 +72,17 @@ def bbox_iou(box1, box2) -> float:
     union = a1 + a2 - inter_area
     return inter_area / union if union > 0 else 0.0
 
-def nms_suppress(dets, iou_thr: float):
-    """Greedy NMS for per-frame duplicate suppression. dets: [x1,y1,x2,y2,conf]."""
+def nms_suppress_with_meta(dets, iou_thr: float):
+    """
+    Greedy NMS for per-frame duplicate suppression.
+    dets: list of dicts {bbox:[x1,y1,x2,y2], conf:float, uid:int|None}
+    """
     if not dets:
         return []
-    dets_sorted = sorted(dets, key=lambda d: d[4], reverse=True)
+    dets_sorted = sorted(dets, key=lambda d: d["conf"], reverse=True)
     kept = []
     for det in dets_sorted:
-        if all(bbox_iou(det[:4], k[:4]) < iou_thr for k in kept):
+        if all(bbox_iou(det["bbox"], k["bbox"]) < iou_thr for k in kept):
             kept.append(det)
     return kept
 
@@ -274,7 +277,7 @@ def probe_cb(pad, info, u: UserState, conf_min: float, stride: int):
     except Exception:
         return Gst.PadProbeReturn.OK
 
-    person_boxes = []
+    person_dets = []
     for d in dets:
         conf = d.get_confidence()
         if conf < conf_min:
@@ -286,11 +289,33 @@ def probe_cb(pad, info, u: UserState, conf_min: float, stride: int):
         y1 = int(bbox.ymin())
         x2 = int(bbox.xmax())
         y2 = int(bbox.ymax())
-        person_boxes.append([x1, y1, x2, y2, conf])
+        uid = None
+        try:
+            track = d.get_objects_typed(hailo.HAILO_UNIQUE_ID)
+            uid = track[0].get_id() if len(track) == 1 else None
+        except Exception:
+            uid = None
+        person_dets.append({"bbox": [x1, y1, x2, y2], "conf": conf, "uid": uid})
 
-    person_boxes = nms_suppress(person_boxes, u.nms_iou)
+    person_dets = nms_suppress_with_meta(person_dets, u.nms_iou)
 
-    track_ids = u.tracker.update(person_boxes, frame_idx)
+    # Prefer Hailo tracker IDs; fall back to Python tracker only when missing.
+    tracker_inputs = []
+    tracker_indices = []
+    final_ids = [-1] * len(person_dets)
+    for idx, det in enumerate(person_dets):
+        if det["uid"] is not None:
+            final_ids[idx] = det["uid"]
+        else:
+            tracker_inputs.append(det["bbox"] + [det["conf"]])
+            tracker_indices.append(idx)
+
+    if tracker_inputs:
+        tracker_results = u.tracker.update(tracker_inputs, frame_idx)
+        for local_idx, pid in enumerate(tracker_results):
+            final_ids[tracker_indices[local_idx]] = pid
+
+    track_ids = final_ids
 
     seen_this_frame = set()
     ids_this_frame = set()
